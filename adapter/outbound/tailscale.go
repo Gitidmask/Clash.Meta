@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/metacubex/tailscale/hostinfo"
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/net/netmon"
+	"github.com/metacubex/tailscale/net/tsaddr"
 	"github.com/metacubex/tailscale/tailcfg"
 	"github.com/metacubex/tailscale/tsnet"
 	D "github.com/miekg/dns"
@@ -76,6 +78,7 @@ type TailscaleStatus struct {
 	Addresses      []string `json:"addresses"`
 	Health         []string `json:"health"`
 	Online         bool     `json:"online"`
+	Routes         []string `json:"routes"`
 }
 
 func init() {
@@ -215,6 +218,27 @@ func (t *Tailscale) Status(ctx context.Context) (*TailscaleStatus, error) {
 	for _, address := range status.TailscaleIPs {
 		addresses = append(addresses, address.String())
 	}
+	routeSet := make(map[string]struct{})
+	for _, peer := range status.Peer {
+		if peer == nil || peer.PrimaryRoutes == nil {
+			continue
+		}
+		for _, prefix := range peer.PrimaryRoutes.AsSlice() {
+			if !prefix.IsValid() ||
+				prefix.Bits() == 0 ||
+				tsaddr.IsTailscaleIP(prefix.Addr()) ||
+				prefix.Addr().IsLinkLocalUnicast() ||
+				prefix.Addr().IsMulticast() {
+				continue
+			}
+			routeSet[prefix.Masked().String()] = struct{}{}
+		}
+	}
+	routes := make([]string, 0, len(routeSet))
+	for route := range routeSet {
+		routes = append(routes, route)
+	}
+	sort.Strings(routes)
 	controlURL := t.option.ControlURL
 	if controlURL == "" {
 		controlURL = "https://controlplane.tailscale.com"
@@ -229,6 +253,7 @@ func (t *Tailscale) Status(ctx context.Context) (*TailscaleStatus, error) {
 		Addresses:      addresses,
 		Health:         append([]string(nil), status.Health...),
 		Online:         status.BackendState == "Running",
+		Routes:         routes,
 	}, nil
 }
 
