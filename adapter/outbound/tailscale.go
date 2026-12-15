@@ -69,16 +69,25 @@ type TailscaleOption struct {
 }
 
 type TailscaleStatus struct {
-	BackendState   string   `json:"backend-state"`
-	AuthURL        string   `json:"auth-url"`
-	Hostname       string   `json:"hostname"`
-	ControlURL     string   `json:"control-url"`
-	InterfaceName  string   `json:"interface-name"`
-	MagicDNSSuffix string   `json:"magic-dns-suffix"`
-	Addresses      []string `json:"addresses"`
-	Health         []string `json:"health"`
-	Online         bool     `json:"online"`
-	Routes         []string `json:"routes"`
+	BackendState   string          `json:"backend-state"`
+	AuthURL        string          `json:"auth-url"`
+	Hostname       string          `json:"hostname"`
+	ControlURL     string          `json:"control-url"`
+	InterfaceName  string          `json:"interface-name"`
+	MagicDNSSuffix string          `json:"magic-dns-suffix"`
+	Addresses      []string        `json:"addresses"`
+	Health         []string        `json:"health"`
+	Online         bool            `json:"online"`
+	Routes         []string        `json:"routes"`
+	Peers          []TailscalePeer `json:"peers"`
+}
+
+type TailscalePeer struct {
+	Hostname string `json:"hostname"`
+	OS       string `json:"os"`
+	Online   bool   `json:"online"`
+	Direct   bool   `json:"direct"`
+	Relay    string `json:"relay"`
 }
 
 func init() {
@@ -239,6 +248,37 @@ func (t *Tailscale) Status(ctx context.Context) (*TailscaleStatus, error) {
 		routes = append(routes, route)
 	}
 	sort.Strings(routes)
+	peers := make([]TailscalePeer, 0, len(status.Peer))
+	for _, peer := range status.Peer {
+		if peer == nil {
+			continue
+		}
+		hostname := strings.TrimSpace(peer.HostName)
+		if hostname == "" {
+			hostname = strings.TrimSuffix(peer.DNSName, ".")
+		}
+		if hostname == "" && len(peer.TailscaleIPs) > 0 {
+			hostname = peer.TailscaleIPs[0].String()
+		}
+		peers = append(peers, TailscalePeer{
+			Hostname: hostname,
+			OS:       peer.OS,
+			Online:   peer.Online,
+			Direct:   peer.CurAddr != "",
+			Relay:    peer.Relay,
+		})
+	}
+	sort.Slice(peers, func(i, j int) bool {
+		if peers[i].Online != peers[j].Online {
+			return peers[i].Online
+		}
+		left := strings.ToLower(peers[i].Hostname)
+		right := strings.ToLower(peers[j].Hostname)
+		if left != right {
+			return left < right
+		}
+		return peers[i].Relay < peers[j].Relay
+	})
 	controlURL := t.option.ControlURL
 	if controlURL == "" {
 		controlURL = "https://controlplane.tailscale.com"
@@ -254,6 +294,7 @@ func (t *Tailscale) Status(ctx context.Context) (*TailscaleStatus, error) {
 		Health:         append([]string(nil), status.Health...),
 		Online:         status.BackendState == "Running",
 		Routes:         routes,
+		Peers:          peers,
 	}, nil
 }
 
