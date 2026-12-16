@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"runtime"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/iface/anet"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -83,11 +85,23 @@ type TailscaleStatus struct {
 }
 
 type TailscalePeer struct {
-	Hostname string `json:"hostname"`
-	OS       string `json:"os"`
-	Online   bool   `json:"online"`
-	Direct   bool   `json:"direct"`
-	Relay    string `json:"relay"`
+	Hostname  string   `json:"hostname"`
+	OS        string   `json:"os"`
+	Online    bool     `json:"online"`
+	Active    bool     `json:"active"`
+	Direct    bool     `json:"direct"`
+	PeerRelay string   `json:"peer-relay"`
+	Relay     string   `json:"relay"`
+	RelayName string   `json:"relay-name"`
+	Addresses []string `json:"addresses"`
+}
+
+type TailscalePingResult struct {
+	LatencyMS int    `json:"latency-ms"`
+	Direct    bool   `json:"direct"`
+	PeerRelay string `json:"peer-relay"`
+	Relay     string `json:"relay"`
+	RelayName string `json:"relay-name"`
 }
 
 func init() {
@@ -177,12 +191,22 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		Ephemeral:  option.Ephemeral,
 		SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
 			log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", option.Name, network, address)
+			ctx, err := outbound.bindingContext(ctx)
+			if err != nil {
+				log.Debugln("[Tailscale](%s) SystemDialer: finish dial %s %s, err: %v", option.Name, network, address, err)
+				return nil, err
+			}
 			conn, err := outbound.dialer.DialContext(ctx, network, address)
 			log.Debugln("[Tailscale](%s) SystemDialer: finish dial %s %s, err: %v", option.Name, network, address, err)
 			return conn, err
 		},
 		SystemPacketListener: func(ctx context.Context, network, address string) (net.PacketConn, error) {
 			log.Debugln("[Tailscale](%s) SystemPacketListener: start listen %s %s", option.Name, network, address)
+			ctx, err := outbound.bindingContext(ctx)
+			if err != nil {
+				log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", option.Name, network, address, err)
+				return nil, err
+			}
 			pc, err := outbound.dialer.ListenPacket(ctx, network, address, netip.AddrPort{})
 			log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", option.Name, network, address, err)
 			return pc, err
@@ -190,6 +214,11 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		ExtraRootCAs: ca.GetCertPool(),
 		LookupHook: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			log.Debugln("[Tailscale](%s) LookupHook: start lookup %s", option.Name, host)
+			ctx, err := outbound.bindingContext(ctx)
+			if err != nil {
+				log.Debugln("[Tailscale](%s) LookupHook: finish lookup %s, ips: %v, err: %v", option.Name, host, nil, err)
+				return nil, err
+			}
 			ips, err := resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver)
 			log.Debugln("[Tailscale](%s) LookupHook: finish lookup %s, ips: %v, err: %v", option.Name, host, ips, err)
 			return ips, err
@@ -219,6 +248,7 @@ func (t *Tailscale) Status(ctx context.Context) (*TailscaleStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	derpMap, _ := lc.CurrentDERPMap(ctx)
 	hostname := t.option.Hostname
 	if status.Self != nil && status.Self.HostName != "" {
 		hostname = status.Self.HostName
@@ -260,12 +290,22 @@ func (t *Tailscale) Status(ctx context.Context) (*TailscaleStatus, error) {
 		if hostname == "" && len(peer.TailscaleIPs) > 0 {
 			hostname = peer.TailscaleIPs[0].String()
 		}
+		peerAddresses := make([]string, 0, len(peer.TailscaleIPs))
+		for _, address := range peer.TailscaleIPs {
+			if address.IsValid() {
+				peerAddresses = append(peerAddresses, address.String())
+			}
+		}
 		peers = append(peers, TailscalePeer{
-			Hostname: hostname,
-			OS:       peer.OS,
-			Online:   peer.Online,
-			Direct:   peer.CurAddr != "",
-			Relay:    peer.Relay,
+			Hostname:  hostname,
+			OS:        peer.OS,
+			Online:    peer.Online,
+			Active:    peer.Active,
+			Direct:    peer.CurAddr != "",
+			PeerRelay: peer.PeerRelay,
+			Relay:     peer.Relay,
+			RelayName: tailscaleRelayName(derpMap, peer.Relay),
+			Addresses: peerAddresses,
 		})
 	}
 	sort.Slice(peers, func(i, j int) bool {
@@ -320,6 +360,69 @@ func (t *Tailscale) Logout(ctx context.Context) error {
 	return lc.Logout(ctx)
 }
 
+func (t *Tailscale) Ping(ctx context.Context, address netip.Addr) (*TailscalePingResult, error) {
+	if err := t.ensureStarted(ctx); err != nil {
+		return nil, err
+	}
+	lc, err := t.server.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	result, err := lc.Ping(ctx, address, tailcfg.PingDisco)
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, errors.New("tailscale ping returned no result")
+	}
+	if result.Err != "" {
+		return nil, errors.New(result.Err)
+	}
+	relay := strings.TrimSpace(result.DERPRegionCode)
+	relayName := ""
+	if relay != "" {
+		derpMap, _ := lc.CurrentDERPMap(ctx)
+		relayName = tailscaleRelayName(derpMap, relay)
+	}
+	return &TailscalePingResult{
+		LatencyMS: tailscalePingLatencyMS(result.LatencySeconds),
+		Direct:    result.Endpoint != "",
+		PeerRelay: result.PeerRelay,
+		Relay:     relay,
+		RelayName: relayName,
+	}, nil
+}
+
+func tailscalePingLatencyMS(seconds float64) int {
+	if seconds <= 0 || math.IsNaN(seconds) {
+		return 1
+	}
+	latency := int(math.Round(seconds * 1000))
+	if latency < 1 {
+		return 1
+	}
+	return latency
+}
+
+func tailscaleRelayName(derpMap *tailcfg.DERPMap, code string) string {
+	code = strings.TrimSpace(code)
+	if derpMap == nil || code == "" {
+		return ""
+	}
+	for _, region := range derpMap.Regions {
+		if region == nil ||
+			!strings.EqualFold(strings.TrimSpace(region.RegionCode), code) {
+			continue
+		}
+		name := strings.TrimSpace(region.RegionName)
+		if strings.EqualFold(name, code) {
+			return ""
+		}
+		return name
+	}
+	return ""
+}
+
 func (t *Tailscale) start() error {
 	t.startOnce.Do(func() {
 		if err := t.server.Start(); err != nil {
@@ -341,10 +444,35 @@ func (t *Tailscale) start() error {
 }
 
 func (t *Tailscale) ensureStarted(ctx context.Context) error {
+	if _, err := t.bindingContext(ctx); err != nil {
+		return err
+	}
 	if err := t.start(); err != nil {
 		return err
 	}
 	return t.waitBackendInitialized(ctx)
+}
+
+func validateTailscaleBinding(option TailscaleOption) (string, error) {
+	interfaceName := strings.TrimSpace(option.Interface)
+	if interfaceName == "" {
+		return "", errors.New("tailscale requires interface-name")
+	}
+	if strings.TrimSpace(option.DialerProxy) != "" {
+		return "", errors.New("tailscale does not support dialer-proxy with interface-name")
+	}
+	return interfaceName, nil
+}
+
+func (t *Tailscale) bindingContext(ctx context.Context) (context.Context, error) {
+	interfaceName, err := validateTailscaleBinding(t.option)
+	if err != nil {
+		return ctx, err
+	}
+	if _, err := iface.ResolveInterface(interfaceName); err != nil {
+		return ctx, fmt.Errorf("tailscale interface %q is unavailable: %w", interfaceName, err)
+	}
+	return resolver.WithInterface(ctx, interfaceName), nil
 }
 
 func (t *Tailscale) watchBackendState() {

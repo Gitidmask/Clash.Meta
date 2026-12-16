@@ -23,15 +23,36 @@ type DNSDialer struct {
 	proxyName    string
 }
 
+type dnsDialerBinding struct {
+	proxyAdapter  C.ProxyAdapter
+	proxyName     string
+	interfaceName string
+}
+
 func NewDNSDialer(r resolver.Resolver, proxyAdapter C.ProxyAdapter, proxyName string) *DNSDialer {
 	return &DNSDialer{r: r, proxyAdapter: proxyAdapter, proxyName: proxyName}
 }
 
+func resolveDNSDialerBinding(ctx context.Context, proxyAdapter C.ProxyAdapter, proxyName string) dnsDialerBinding {
+	interfaceName := resolver.InterfaceFrom(ctx)
+	if interfaceName == "" {
+		return dnsDialerBinding{
+			proxyAdapter: proxyAdapter,
+			proxyName:    proxyName,
+		}
+	}
+	return dnsDialerBinding{interfaceName: interfaceName}
+}
+
 func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	binding := resolveDNSDialerBinding(ctx, d.proxyAdapter, d.proxyName)
 	r := d.r
-	proxyName := d.proxyName
-	proxyAdapter := d.proxyAdapter
+	proxyName := binding.proxyName
+	proxyAdapter := binding.proxyAdapter
 	var opts []dialer.Option
+	if binding.interfaceName != "" {
+		opts = append(opts, dialer.WithInterface(binding.interfaceName))
+	}
 	var rule C.Rule
 	metadata := &C.Metadata{
 		NetWork: C.TCP,
@@ -129,10 +150,14 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
 }
 
 func (d *DNSDialer) ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error) {
+	binding := resolveDNSDialerBinding(ctx, d.proxyAdapter, d.proxyName)
 	r := d.r
-	proxyAdapter := d.proxyAdapter
-	proxyName := d.proxyName
+	proxyAdapter := binding.proxyAdapter
+	proxyName := binding.proxyName
 	var opts []dialer.Option
+	if binding.interfaceName != "" {
+		opts = append(opts, dialer.WithInterface(binding.interfaceName))
+	}
 	metadata := &C.Metadata{
 		NetWork: C.UDP,
 		Type:    C.INNER,
